@@ -34,5 +34,19 @@ modules:
         - rlm-guard.service
       enabled:
         - rlm-guard.service
-
+        
+  - type: dnf
+    install:
+      packages:
+        - hostapd
+        - dnsmasq
+        - iw
+        - iptables
+        - python3-gobject
+        - libadwaita
+        
+  - type: script
+    scripts: 
+      - install-gnome-wifi-hotspot.sh
+        
   - type: signing # this sets up the proper policy & signing files for signed images to work fully
