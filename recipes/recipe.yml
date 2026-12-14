@@ -22,5 +22,12 @@ modules:
       packages:
         - https://github.com/jayashankarvr/rlm/releases/download/v0.2.10/rlm-0.2.10-1.x86_64.rpm
         - https://github.com/jayashankarvr/rlm/releases/download/v0.2.10/rlm-gtk-0.2.10-1.x86_64.rpm
+        
+  - type: systemd
+    user:
+      unmasked:
+        - rlm-guard.service
+      enabled:
+        - rlm-guard.service
 
   - type: signing # this sets up the proper policy & signing files for signed images to work fully
