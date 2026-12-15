@@ -1,9 +1,9 @@
 ---
 # yaml-language-server: $schema=https://schema.blue-build.org/recipe-v1.json
 # image will be published to ghcr.io/<user>/<name>
-name: stillos-rlm
+name: stillos-custom
 # description will be included in the image's metadata
-description: stillOS with rlm (Resource Limit Manager) preconfigured and the guard feature enabled. Credits to jayashankarvr for the upstream project.
+description: stillOS with personal enhancements applied. Credits to jayashankarvr for rlm, and erhanzeyrek for gnome-wifi-hotspot.
 
 # the base image to build on top of (FROM) and the version tag to use
 base-image: quay.io/stillhq/stillos-workstation
