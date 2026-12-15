@@ -1,0 +1,2 @@
+[org.gnome.shell:stillos]
+enabled-extensions = ['dash-to-panel@jderose9.github.com', 'gtk4-ding@smedius.gitlab.com', 'appindicatorsupport@rgcjonas.gmail.com', 'still-gnome-extension@stillhq.io', 'caffeine@patapon.info', 'arcmenu@arcmenu.com', 'wifi-hotspot@erhanzeyrek']
