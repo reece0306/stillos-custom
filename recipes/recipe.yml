@@ -12,12 +12,13 @@ image-version: latest # You can pin to a specific version of Fedora as well
 # module configuration, executed in order
 # you can include multiple instances of the same module
 modules:
-# Enable Pressure Stall Information for rlm to work and zswap to replace zram
+# Enable Pressure Stall Information for rlm to work, enable zswap and shrinker for swap
   - type: kargs
     arch: x86_64
     kargs:
       - psi=1
       - zswap.enabled=1
+      - zswap.shrinker_enabled=1
   
 # remove zram-generator (default swap mode in stillOS) for the new swapfile to work
   - type: script
