@@ -52,10 +52,11 @@ install -d -m 0755 /usr/share/doc/mounty
 install -o root -g root -m 0644 "$ROOT/README.md" /usr/share/doc/mounty/README.md
 install -o root -g root -m 0644 "$ROOT/SECURITY.md" /usr/share/doc/mounty/SECURITY.md
 
-systemctl daemon-reload
-systemctl restart mountyd.service 2>/dev/null || true
-systemctl enable --now iscsid.service 2>/dev/null || true
-systemctl enable iscsi.service 2>/dev/null || true
+# Handle service stuff in the build process
+#systemctl daemon-reload
+#systemctl restart mountyd.service 2>/dev/null || true
+#systemctl enable --now iscsid.service 2>/dev/null || true
+#systemctl enable iscsi.service 2>/dev/null || true
 
 echo "Mounty system service 2.0.2 installed."
 echo "Check it with: gdbus call --system --dest io.pmhs.Mounty.Service --object-path /io/pmhs/Mounty/Service --method io.pmhs.Mounty.Service1.GetVersion"
