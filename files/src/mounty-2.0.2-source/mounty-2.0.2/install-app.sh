@@ -24,9 +24,7 @@ install -D -m 0644 "$ROOT/data/io.pmhs.Mounty.desktop" /usr/share/applications/i
 install -D -m 0644 "$ROOT/data/io.pmhs.Mounty.metainfo.xml" /usr/share/metainfo/io.pmhs.Mounty.metainfo.xml
 install -D -m 0644 "$ROOT/data/icons/hicolor/scalable/apps/io.pmhs.Mounty.svg" /usr/share/icons/hicolor/scalable/apps/io.pmhs.Mounty.svg
 install -D -m 0644 "$ROOT/data/icons/hicolor/symbolic/apps/io.pmhs.Mounty-symbolic.svg" /usr/share/icons/hicolor/symbolic/apps/io.pmhs.Mounty-symbolic.svg
-
-# Not needed in the container environment
-#command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
-#command -v update-desktop-database >/dev/null && update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+command -v update-desktop-database >/dev/null && update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
 
 echo "Mounty 2.0.2 installed."
