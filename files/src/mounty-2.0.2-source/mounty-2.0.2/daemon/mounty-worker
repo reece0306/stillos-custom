@@ -1,0 +1,1566 @@
+#!/usr/bin/env python3
+"""Root-only worker used by the Mounty system D-Bus service.
+
+The D-Bus service performs polkit authorization, starts this allow-listed worker
+with one JSON request on standard input, and forwards its newline-delimited JSON
+events to the graphical client. Users never execute this worker directly.
+"""
+from __future__ import annotations
+
+import ctypes
+import datetime as dt
+import fcntl
+import glob
+import hashlib
+import ipaddress
+import json
+import os
+import pwd
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Iterable
+
+VERSION = "2.0.2"
+FSTAB = Path("/etc/fstab")
+CONFIG_DIR = Path("/etc/mounty")
+STATE_FILE = CONFIG_DIR / "shares.json"
+CREDENTIAL_DIR = CONFIG_DIR / "credentials"
+BACKUP_DIR = CONFIG_DIR / "backups"
+LOCK_FILE = Path("/run/lock/mounty.lock")
+RUN_DIR = Path("/run/mounty")
+MAX_PAYLOAD = 1024 * 1024
+BLOCK_BEGIN = "# BEGIN MOUNTY "
+BLOCK_END = "# END MOUNTY "
+ACTIVE_PROCESS: subprocess.Popen[str] | None = None
+CANCELLED = False
+
+
+class MountyError(RuntimeError):
+    pass
+
+
+class CommandError(MountyError):
+    def __init__(self, message: str, returncode: int = 1):
+        super().__init__(message)
+        self.returncode = returncode
+
+
+def emit(event_type: str, **data: Any) -> None:
+    payload = {"type": event_type, **data}
+    print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), flush=True)
+
+
+def log(message: str, level: str = "info") -> None:
+    emit("log", level=level, message=message)
+
+
+def progress(fraction: float, message: str) -> None:
+    emit("progress", fraction=max(0.0, min(1.0, fraction)), message=message)
+
+
+def result(kind: str, data: Any) -> None:
+    emit("result", kind=kind, data=data)
+
+
+def summary(success: bool, message: str, **extra: Any) -> None:
+    emit("summary", success=success, message=message, **extra)
+
+
+def require_root() -> None:
+    if os.geteuid() != 0:
+        raise MountyError("Mounty storage operations must run through the root system service.")
+
+
+def read_payload() -> dict[str, Any]:
+    raw = sys.stdin.buffer.read(MAX_PAYLOAD + 1)
+    if len(raw) > MAX_PAYLOAD:
+        raise MountyError("Request payload is too large.")
+    if not raw.strip():
+        return {}
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise MountyError(f"Invalid request data: {exc}") from exc
+    if not isinstance(value, dict):
+        raise MountyError("Request payload must be a JSON object.")
+    return value
+
+
+def safe_text(value: Any, field: str, *, required: bool = True, max_len: int = 4096) -> str:
+    text = str(value if value is not None else "").strip()
+    if required and not text:
+        raise MountyError(f"{field} is required.")
+    if len(text) > max_len:
+        raise MountyError(f"{field} is too long.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise MountyError(f"{field} contains unsupported control characters.")
+    return text
+
+
+def secret_text(value: Any, field: str, *, required: bool = False, max_len: int = 4096) -> str:
+    text = str(value if value is not None else "")
+    if required and not text:
+        raise MountyError(f"{field} is required.")
+    if len(text) > max_len:
+        raise MountyError(f"{field} is too long.")
+    if "\n" in text or "\r" in text or "\x00" in text:
+        raise MountyError(f"{field} contains unsupported control characters.")
+    return text
+
+
+def bool_value(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    return str(value).lower() in {"1", "true", "yes", "on"}
+
+
+def invoking_user() -> tuple[int, int, str]:
+    raw_uid = os.environ.get("MOUNTY_UID") or os.environ.get("PKEXEC_UID", "")
+    try:
+        uid = int(raw_uid)
+        record = pwd.getpwuid(uid)
+        return uid, record.pw_gid, record.pw_name
+    except (ValueError, KeyError):
+        return 0, 0, "root"
+
+
+def ensure_layout() -> None:
+    CONFIG_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
+    CREDENTIAL_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    BACKUP_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    RUN_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for directory, mode in (
+        (CONFIG_DIR, 0o755),
+        (CREDENTIAL_DIR, 0o700),
+        (BACKUP_DIR, 0o700),
+        (RUN_DIR, 0o700),
+    ):
+        if directory.is_symlink():
+            raise MountyError(f"Refusing unsafe symbolic-link directory: {directory}")
+        os.chown(directory, 0, 0)
+        os.chmod(directory, mode)
+    if not STATE_FILE.exists():
+        atomic_json_write(STATE_FILE, {"version": 1, "shares": []}, 0o600)
+    elif STATE_FILE.is_symlink() or not STATE_FILE.is_file():
+        raise MountyError(f"Refusing unsafe Mounty state path: {STATE_FILE}")
+    else:
+        os.chown(STATE_FILE, 0, 0)
+        os.chmod(STATE_FILE, 0o600)
+
+
+HOST_ENVIRONMENT_REMOVE = {
+    "LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH",
+    "TCL_LIBRARY", "TK_LIBRARY", "GI_TYPELIB_PATH",
+    "GIO_EXTRA_MODULES", "GTK_PATH", "QT_PLUGIN_PATH",
+    "QT_QPA_PLATFORM_PLUGIN_PATH",
+}
+
+
+def clean_host_environment(source: dict[str, str] | None = None) -> dict[str, str]:
+    """Remove inherited GUI/runtime paths before executing host binaries."""
+    environment = dict(os.environ if source is None else source)
+    for name in HOST_ENVIRONMENT_REMOVE:
+        environment.pop(name, None)
+    # Use the host's normal executable search path even if the launching desktop
+    # supplied a minimal or application-specific PATH.
+    environment["PATH"] = environment.get("PATH") or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    return environment
+
+
+def restore_security_context(path: Path) -> None:
+    """Restore the default SELinux label when restorecon is available."""
+    restorecon = shutil.which("restorecon")
+    if restorecon:
+        subprocess.run(
+            [restorecon, "-F", str(path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=15,
+            env=clean_host_environment(),
+        )
+
+
+def atomic_write(path: Path, data: str | bytes, mode: int, owner: tuple[int, int] = (0, 0)) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = data.encode("utf-8") if isinstance(data, str) else data
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, mode)
+        os.chown(temporary, owner[0], owner[1])
+        os.replace(temporary, path)
+        restore_security_context(path)
+        directory_fd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def atomic_json_write(path: Path, value: Any, mode: int) -> None:
+    atomic_write(path, json.dumps(value, indent=2, sort_keys=True) + "\n", mode)
+
+
+def load_state() -> dict[str, Any]:
+    ensure_layout()
+    try:
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise MountyError("Mounty state database is unreadable or invalid JSON.") from exc
+    if not isinstance(state, dict) or not isinstance(state.get("shares"), list):
+        raise MountyError("Mounty state database has an invalid structure.")
+    if any(not isinstance(item, dict) for item in state["shares"]):
+        raise MountyError("Mounty state database contains an invalid share record.")
+    return state
+
+
+def save_state(state: dict[str, Any]) -> None:
+    state["version"] = 1
+    atomic_json_write(STATE_FILE, state, 0o600)
+
+
+def terminate_active_process() -> None:
+    global ACTIVE_PROCESS
+    process = ACTIVE_PROCESS
+    if process is None or process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            return
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+
+
+def cancellation_handler(_signum: int, _frame: Any) -> None:
+    global CANCELLED
+    CANCELLED = True
+    terminate_active_process()
+    raise KeyboardInterrupt
+
+
+def enable_parent_death_signal() -> None:
+    """Terminate the worker if the supervising D-Bus service disappears."""
+    if sys.platform != "linux":
+        return
+    parent = os.getppid()
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        # PR_SET_PDEATHSIG = 1
+        if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0:
+            return
+        if os.getppid() != parent:
+            os.kill(os.getpid(), signal.SIGTERM)
+    except (AttributeError, OSError):
+        return
+
+
+def run_command(
+    command: list[str],
+    *,
+    timeout: int = 60,
+    check: bool = True,
+    env: dict[str, str] | None = None,
+    display: str | None = None,
+    stream: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    global ACTIVE_PROCESS
+    if CANCELLED:
+        raise KeyboardInterrupt
+    shown = display or " ".join(command)
+    log(f"Running: {shown}", "command")
+    effective_env = clean_host_environment(env)
+    try:
+        process = subprocess.Popen(
+            command,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=effective_env,
+            start_new_session=True,
+        )
+        ACTIVE_PROCESS = process
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            terminate_active_process()
+            output, _ = process.communicate()
+            raise CommandError(f"Command timed out after {timeout} seconds: {shown}", 124) from exc
+        completed = subprocess.CompletedProcess(command, process.returncode, output or "", None)
+    except FileNotFoundError as exc:
+        raise CommandError(f"Required command was not found: {command[0]}", 127) from exc
+    finally:
+        ACTIVE_PROCESS = None
+    output = completed.stdout or ""
+    if stream:
+        for line in output.splitlines():
+            log(line, "output")
+    if check and completed.returncode != 0:
+        tail = output.strip().splitlines()[-1] if output.strip() else "no error output"
+        raise CommandError(f"Command failed ({completed.returncode}): {tail}", completed.returncode)
+    return completed
+
+
+def command_exists(name: str) -> bool:
+    return shutil.which(name) is not None
+
+
+def detect_distribution() -> tuple[str, str]:
+    values: dict[str, str] = {}
+    try:
+        for line in Path("/etc/os-release").read_text(encoding="utf-8").splitlines():
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            values[key] = value.strip().strip('"')
+    except OSError as exc:
+        raise MountyError("Unable to read /etc/os-release.") from exc
+    distro_id = values.get("ID", "").lower()
+    distro_like = values.get("ID_LIKE", "").lower().split()
+    pretty = values.get("PRETTY_NAME", distro_id or "Unknown Linux")
+    family_values = {distro_id, *distro_like}
+    if family_values & {"arch", "cachyos", "endeavouros", "manjaro"}:
+        return "arch", pretty
+    if family_values & {"fedora", "rhel", "centos", "nobara", "bazzite", "aurora"}:
+        return "fedora", pretty
+    if family_values & {"debian", "ubuntu", "linuxmint", "pop"}:
+        return "debian", pretty
+    return "unsupported", pretty
+
+
+DEPENDENCY_COMMANDS = {
+    "nfs": ["mount.nfs"],
+    "nfs_discovery": ["showmount"],
+    "cifs": ["mount.cifs"],
+    "cifs_discovery": ["smbclient"],
+    "iscsi": ["iscsiadm"],
+    "core": ["findmnt", "mount", "umount", "systemctl", "ip", "getent", "lsblk", "blkid"],
+}
+
+
+def dependency_status() -> dict[str, Any]:
+    family, pretty = detect_distribution()
+    groups: dict[str, Any] = {}
+    missing_all: list[str] = []
+    for group, commands in DEPENDENCY_COMMANDS.items():
+        missing = [name for name in commands if not command_exists(name)]
+        groups[group] = {"ok": not missing, "missing": missing}
+        missing_all.extend(missing)
+    return {
+        "distribution_family": family,
+        "distribution_name": pretty,
+        "groups": groups,
+        "missing": sorted(set(missing_all)),
+        "ok": not missing_all,
+        # Compatibility keys used by the GUI. The worker is installed root-owned and
+        # can only be reached through the authorized D-Bus service.
+        "helper_version": VERSION,
+        "helper_owner_uid": os.stat(__file__).st_uid,
+        "helper_mode": stat.S_IMODE(os.stat(__file__).st_mode),
+        "helper_secure": os.stat(__file__).st_uid == 0 and not (stat.S_IMODE(os.stat(__file__).st_mode) & 0o022),
+        "backend_mode": "system-dbus-service",
+    }
+
+
+def install_dependencies(_: dict[str, Any]) -> None:
+    family, pretty = detect_distribution()
+    log(f"Detected host: {pretty}")
+    progress(0.1, "Preparing package installation")
+    if family == "arch":
+        command = ["pacman", "-S", "--needed", "--noconfirm", "nfs-utils", "cifs-utils", "smbclient", "open-iscsi", "util-linux", "iproute2"]
+    elif family == "fedora":
+        command = ["dnf", "install", "-y", "nfs-utils", "cifs-utils", "samba-client", "iscsi-initiator-utils", "util-linux", "iproute"]
+    elif family == "debian":
+        env = os.environ.copy()
+        env["DEBIAN_FRONTEND"] = "noninteractive"
+        run_command(["apt-get", "update"], timeout=900, env=env)
+        command = ["apt-get", "install", "-y", "nfs-common", "cifs-utils", "smbclient", "open-iscsi", "util-linux", "iproute2"]
+        run_command(command, timeout=1800, env=env)
+        command = []
+    else:
+        raise MountyError(f"Automatic dependency installation is not supported on {pretty}.")
+    if command:
+        run_command(command, timeout=1800)
+    progress(0.8, "Enabling iSCSI services")
+    run_command(["systemctl", "enable", "--now", "iscsid.service"], timeout=60, check=False)
+    run_command(["systemctl", "enable", "iscsi.service"], timeout=60, check=False)
+    status = dependency_status()
+    result("dependency_status", status)
+    if not status["ok"]:
+        raise MountyError("Some required host commands are still missing after package installation.")
+    progress(1.0, "Dependencies installed")
+    summary(True, "All required storage dependencies are installed.")
+
+
+def require_dependencies(*groups: str) -> None:
+    status = dependency_status()
+    missing: list[str] = []
+    for group in ("core", *groups):
+        missing.extend(status["groups"].get(group, {}).get("missing", []))
+    if missing:
+        raise MountyError("Missing host dependencies: " + ", ".join(sorted(set(missing))))
+
+
+def validate_mount_target(raw: Any) -> str:
+    text = safe_text(raw, "Local mount folder")
+    path = Path(text)
+    if not path.is_absolute():
+        raise MountyError("Local mount folder must be an absolute path.")
+    normalized = os.path.normpath(text)
+    if normalized == "/":
+        raise MountyError("The root filesystem cannot be used as a mount folder.")
+    critical = ("/boot", "/dev", "/etc", "/proc", "/sys", "/usr", "/bin", "/sbin", "/lib", "/lib64")
+    if any(normalized == root or normalized.startswith(root + "/") for root in critical):
+        raise MountyError(f"Refusing unsafe mount folder: {normalized}")
+    resolved = str(Path(normalized).resolve(strict=False))
+    if resolved != normalized:
+        raise MountyError("Mount folder paths must not contain symbolic links.")
+    if any(resolved == root or resolved.startswith(root + "/") for root in critical):
+        raise MountyError(f"Refusing unsafe resolved mount folder: {resolved}")
+    return normalized
+
+
+def validate_host(raw: Any, field: str = "Server") -> str:
+    host = safe_text(raw, field, max_len=255)
+    if any(ch.isspace() for ch in host) or "/" in host:
+        raise MountyError(f"{field} is not a valid hostname or IP address.")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    return host
+
+
+def normalized_nfs_source(server: str, export_path: str) -> str:
+    if not export_path.startswith("/"):
+        export_path = "/" + export_path
+    try:
+        address = ipaddress.ip_address(server)
+        shown_server = f"[{server}]" if address.version == 6 else server
+    except ValueError:
+        shown_server = server
+    return f"{shown_server}:{export_path}"
+
+
+def fstab_escape(value: str) -> str:
+    if any(ch in value for ch in "\n\r"):
+        raise MountyError("fstab values cannot contain line breaks.")
+    return value.replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011")
+
+
+def fstab_unescape(value: str) -> str:
+    return value.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
+
+
+def fstab_fields() -> list[tuple[str, str, str, str]]:
+    entries: list[tuple[str, str, str, str]] = []
+    try:
+        lines = FSTAB.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return entries
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        fields = stripped.split()
+        if len(fields) >= 4:
+            entries.append((fstab_unescape(fields[0]), fstab_unescape(fields[1]), fields[2], fields[3]))
+    return entries
+
+
+def ensure_unique(source: str, target: str) -> None:
+    for existing_source, existing_target, _, _ in fstab_fields():
+        if os.path.normpath(existing_target) == os.path.normpath(target):
+            raise MountyError(f"{target} already has an /etc/fstab entry.")
+        if existing_source == source:
+            raise MountyError(f"{source} is already configured in /etc/fstab.")
+
+
+def prepare_target(target: str, uid: int, gid: int, user_owned: bool) -> None:
+    path = Path(target)
+    path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or str(path.resolve(strict=True)) != target:
+        raise MountyError("Mount folder changed to or contains a symbolic link during creation.")
+    if not path.is_dir():
+        raise MountyError(f"Mount target is not a directory: {target}")
+    if not os.path.ismount(target):
+        os.chmod(target, 0o775 if user_owned else 0o755)
+        if user_owned:
+            os.chown(target, uid, gid)
+    log(f"Prepared mount folder: {target}")
+
+
+def backup_fstab() -> Path:
+    ensure_layout()
+    if FSTAB.is_symlink() or not FSTAB.is_file():
+        raise MountyError(f"Refusing unsafe or missing fstab path: {FSTAB}")
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backup = BACKUP_DIR / f"fstab-{stamp}.bak"
+    shutil.copy2(FSTAB, backup)
+    os.chmod(backup, 0o600)
+    backups = sorted(BACKUP_DIR.glob("fstab-*.bak"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in backups[20:]:
+        old.unlink(missing_ok=True)
+    log(f"Created fstab backup: {backup}")
+    return backup
+
+
+def validate_fstab() -> None:
+    completed = run_command(["findmnt", "--verify", "--verbose", "--tab-file", str(FSTAB)], timeout=30, check=False)
+    if completed.returncode != 0:
+        raise MountyError("The updated /etc/fstab failed validation.")
+
+
+def append_managed_block(share_id: str, share_type: str, entry: str) -> Path:
+    backup = backup_fstab()
+    original = FSTAB.read_text(encoding="utf-8")
+    separator = "" if original.endswith("\n") else "\n"
+    block = (
+        f"{separator}\n{BLOCK_BEGIN}{share_id} {share_type}\n"
+        "# Managed by Mounty. Remove this complete block if editing manually.\n"
+        f"{entry}\n"
+        f"{BLOCK_END}{share_id}\n"
+    )
+    try:
+        atomic_write(FSTAB, original + block, 0o644)
+        validate_fstab()
+        run_command(["systemctl", "daemon-reload"], timeout=30, check=False, stream=False)
+    except Exception:
+        atomic_write(FSTAB, backup.read_bytes(), 0o644)
+        run_command(["systemctl", "daemon-reload"], timeout=30, check=False, stream=False)
+        raise
+    return backup
+
+
+def restore_fstab(backup: Path) -> None:
+    if backup.is_symlink() or not backup.is_file():
+        raise MountyError(f"Cannot restore invalid fstab backup: {backup}")
+    atomic_write(FSTAB, backup.read_bytes(), 0o644)
+    run_command(["systemctl", "daemon-reload"], timeout=30, check=False, stream=False)
+    log("Rolled back /etc/fstab to the previous version.", "warning")
+
+
+def remove_managed_block(share_id: str) -> Path:
+    backup = backup_fstab()
+    lines = FSTAB.read_text(encoding="utf-8").splitlines(keepends=True)
+    output: list[str] = []
+    inside = False
+    found_begin = False
+    found_end = False
+    for line in lines:
+        stripped = line.rstrip("\r\n")
+        if stripped.startswith(f"{BLOCK_BEGIN}{share_id} "):
+            if inside or found_begin:
+                raise MountyError("The managed fstab block is duplicated or malformed; no changes were made.")
+            inside = True
+            found_begin = True
+            continue
+        if inside and stripped == f"{BLOCK_END}{share_id}":
+            inside = False
+            found_end = True
+            continue
+        if not inside:
+            output.append(line)
+    if not found_begin:
+        raise MountyError("The managed fstab block was not found; nothing was removed.")
+    if inside or not found_end:
+        raise MountyError("The managed fstab block is incomplete; no changes were made.")
+    try:
+        atomic_write(FSTAB, "".join(output), 0o644)
+        validate_fstab()
+        run_command(["systemctl", "daemon-reload"], timeout=30, check=False, stream=False)
+    except Exception:
+        restore_fstab(backup)
+        raise
+    return backup
+
+
+def mount_target(target: str, timeout: int = 45) -> None:
+    run_command(["mount", target], timeout=timeout)
+    if run_command(["findmnt", "--mountpoint", target], timeout=10, check=False, stream=False).returncode != 0:
+        raise MountyError(f"Mount command completed but {target} is not mounted.")
+
+
+def unmount_target(target: str) -> None:
+    if os.path.ismount(target):
+        run_command(["umount", target], timeout=45)
+
+
+def temporary_mount(source: str, fstype: str, options: str, timeout: int = 30) -> None:
+    probe = Path(tempfile.mkdtemp(prefix="probe-", dir=RUN_DIR))
+    try:
+        command = ["mount", "-t", fstype]
+        if options:
+            command += ["-o", options]
+        command += [source, str(probe)]
+        run_command(command, timeout=timeout, display=f"mount test for {source}")
+    finally:
+        run_command(["umount", str(probe)], timeout=20, check=False, stream=False)
+        shutil.rmtree(probe, ignore_errors=True)
+
+
+def make_share_record(share_type: str, source: str, target: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "id": str(uuid.uuid4()),
+        "type": share_type,
+        "source": source,
+        "target": target,
+        "created": dt.datetime.now(dt.timezone.utc).isoformat(),
+        **extra,
+    }
+
+
+def record_fstab_entry(record: dict[str, Any]) -> str:
+    stored = str(record.get("fstab_entry", "")).strip()
+    if stored:
+        if "\n" in stored or "\r" in stored:
+            raise MountyError("Stored fstab entry contains an invalid line break.")
+        return stored
+
+    share_type = str(record.get("type", ""))
+    source = safe_text(record.get("source"), "Stored share source")
+    target = validate_mount_target(record.get("target"))
+    automount = bool(record.get("automount", True))
+
+    if share_type == "nfs":
+        version = str(record.get("version", "auto"))
+        options = ["rw", "_netdev", "nofail", "noauto"]
+        if version in {"3", "4"}:
+            options.append(f"vers={version}")
+        if automount:
+            options += [
+                "x-systemd.automount", "x-systemd.idle-timeout=10min",
+                "x-systemd.device-timeout=15s", "x-systemd.mount-timeout=45s",
+            ]
+        return f"{fstab_escape(source)} {fstab_escape(target)} nfs {','.join(options)} 0 0"
+
+    if share_type == "cifs":
+        guest = bool(record.get("guest", False))
+        credential = str(record.get("credential_file", ""))
+        if not guest and not credential:
+            raise MountyError("Stored SMB share has no credential-file path.")
+        auth = "guest" if guest else f"credentials={credential}"
+        uid = int(record.get("uid", 0))
+        gid = int(record.get("gid", 0))
+        version = str(record.get("version", "3.0"))
+        options = [
+            auth, f"uid={uid}", f"gid={gid}", "file_mode=0664", "dir_mode=0775",
+            "iocharset=utf8", "_netdev", "nofail", "noauto",
+        ]
+        if version != "default":
+            options.append(f"vers={version}")
+        if automount:
+            options += [
+                "x-systemd.automount", "x-systemd.idle-timeout=10min",
+                "x-systemd.device-timeout=15s", "x-systemd.mount-timeout=45s",
+            ]
+        return f"{fstab_escape(source)} {fstab_escape(target)} cifs {','.join(options)} 0 0"
+
+    if share_type == "iscsi":
+        fstype = safe_text(record.get("fstype"), "Stored iSCSI filesystem type", max_len=64)
+        options = [
+            "defaults", "_netdev", "nofail", "noauto",
+            "x-systemd.requires=iscsid.service",
+            "x-systemd.requires=iscsi.service",
+            "x-systemd.after=network-online.target",
+            "x-systemd.after=iscsid.service",
+            "x-systemd.after=iscsi.service",
+        ]
+        if automount:
+            options += [
+                "x-systemd.automount", "x-systemd.device-timeout=45s",
+                "x-systemd.mount-timeout=60s",
+            ]
+        return f"{fstab_escape(source)} {fstab_escape(target)} {fstype} {','.join(options)} 0 2"
+
+    raise MountyError(f"Unsupported stored share type: {share_type}")
+
+
+def add_state_share(record: dict[str, Any]) -> None:
+    state = load_state()
+    state["shares"].append(record)
+    save_state(state)
+
+
+def replace_state_share(record: dict[str, Any]) -> None:
+    state = load_state()
+    state["shares"] = [record if item.get("id") == record.get("id") else item for item in state["shares"]]
+    save_state(state)
+
+
+def remove_state_share(share_id: str) -> dict[str, Any]:
+    state = load_state()
+    match = next((item for item in state["shares"] if item.get("id") == share_id), None)
+    if match is None:
+        raise MountyError("The selected Mounty share no longer exists.")
+    state["shares"] = [item for item in state["shares"] if item.get("id") != share_id]
+    save_state(state)
+    return match
+
+
+def action_status(_: dict[str, Any]) -> None:
+    status = dependency_status()
+    result("dependency_status", status)
+    summary(True, "System service and dependency status refreshed.")
+
+
+def parse_showmount_exports(output: str) -> list[dict[str, str]]:
+    exports: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("/"):
+            continue
+        match = re.match(r"^(\S+)(?:\s+(.*))?$", line)
+        if not match:
+            continue
+        path = match.group(1)
+        clients = (match.group(2) or "Everyone").strip()
+        if path in seen:
+            continue
+        seen.add(path)
+        exports.append({"path": path, "clients": clients})
+    return exports
+
+
+def parse_smbclient_shares(output: str) -> list[dict[str, str]]:
+    shares: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw_line in output.splitlines():
+        parts = raw_line.rstrip("\r\n").split("|", 2)
+        if len(parts) < 2 or parts[0].strip().lower() != "disk":
+            continue
+        name = parts[1].strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        shares.append({
+            "name": name,
+            "comment": parts[2].strip() if len(parts) > 2 else "",
+            "hidden": name.endswith("$"),
+        })
+    return shares
+
+
+def action_nfs_discover(payload: dict[str, Any]) -> None:
+    require_dependencies("nfs_discovery")
+    server = validate_host(payload.get("server"))
+    progress(0.15, f"Contacting NFS server {server}")
+    completed = run_command(
+        ["showmount", "-e", server],
+        timeout=35,
+        check=False,
+        display=f"showmount export discovery for {server}",
+        stream=True,
+    )
+    if completed.returncode != 0:
+        raise MountyError(
+            "NFS export discovery failed. Check the server address, firewall and rpcbind/mountd service. "
+            "An NFSv4-only server may require entering the export path manually."
+        )
+    exports = parse_showmount_exports(completed.stdout)
+    result("nfs_exports", exports)
+    progress(1.0, "NFS discovery complete")
+    if exports:
+        summary(True, f"Discovered {len(exports)} NFS export(s) on {server}.")
+    else:
+        summary(False, f"{server} responded, but no NFS exports were advertised.", completed=True)
+
+
+def smb_auth_file(username: str, password: str, domain: str) -> Path:
+    RUN_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, raw_path = tempfile.mkstemp(prefix="smb-auth-", suffix=".conf", dir=RUN_DIR)
+    path = Path(raw_path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(f"username = {username}\n")
+            handle.write(f"password = {password}\n")
+            if domain:
+                handle.write(f"domain = {domain}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(path, 0o600)
+        os.chown(path, 0, 0)
+        return path
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def action_cifs_discover(payload: dict[str, Any]) -> None:
+    require_dependencies("cifs_discovery")
+    server = validate_host(payload.get("server"))
+    guest = bool_value(payload.get("guest"), False)
+    username = safe_text(payload.get("username"), "SMB username", required=not guest, max_len=255)
+    password = secret_text(payload.get("password"), "SMB password")
+    domain = safe_text(payload.get("domain"), "SMB domain", required=False, max_len=255)
+    version = safe_text(payload.get("version") or "default", "SMB version", max_len=16)
+    if version not in {"default", "3.1.1", "3.02", "3.0", "2.1", "2.0"}:
+        raise MountyError("Unsupported SMB version.")
+
+    command = ["smbclient", "-g", "-L", server]
+    if version.startswith("3"):
+        command += ["-m", "SMB3"]
+    elif version.startswith("2"):
+        command += ["-m", "SMB2"]
+
+    authentication: Path | None = None
+    try:
+        if guest:
+            command.append("-N")
+        else:
+            authentication = smb_auth_file(username, password, domain)
+            command += ["-A", str(authentication)]
+        progress(0.15, f"Contacting SMB server {server}")
+        completed = run_command(
+            command,
+            timeout=40,
+            check=False,
+            display=f"smbclient share discovery for //{server}",
+            stream=True,
+        )
+    finally:
+        if authentication is not None:
+            authentication.unlink(missing_ok=True)
+
+    if completed.returncode != 0:
+        raise MountyError("SMB share discovery failed. Check the server, credentials, protocol version and port 445.")
+    shares = parse_smbclient_shares(completed.stdout)
+    result("cifs_shares", shares)
+    progress(1.0, "SMB discovery complete")
+    if shares:
+        summary(True, f"Discovered {len(shares)} SMB disk share(s) on {server}.")
+    else:
+        summary(False, f"{server} responded, but no browseable SMB disk shares were returned.", completed=True)
+
+
+def action_add_nfs(payload: dict[str, Any]) -> None:
+    require_dependencies("nfs")
+    progress(0.05, "Validating NFS settings")
+    server = validate_host(payload.get("server"))
+    export_path = safe_text(payload.get("export"), "NFS export path")
+    if not export_path.startswith("/"):
+        export_path = "/" + export_path
+    target = validate_mount_target(payload.get("target"))
+    automount = bool_value(payload.get("automount"), True)
+    verify = bool_value(payload.get("verify"), True)
+    nfs_version = safe_text(payload.get("version") or "auto", "NFS version", max_len=8)
+    if nfs_version not in {"auto", "4", "3"}:
+        raise MountyError("Unsupported NFS version. Choose Automatic, 4 or 3.")
+    source = normalized_nfs_source(server, export_path)
+    ensure_unique(source, target)
+    uid, gid, _ = invoking_user()
+    prepare_target(target, uid, gid, False)
+    version_test_option = "" if nfs_version == "auto" else f",vers={nfs_version}"
+    if verify:
+        progress(0.25, "Testing the NFS export")
+        temporary_mount(source, "nfs", f"ro,soft,timeo=5,retrans=1{version_test_option}", 30)
+    options = ["rw", "_netdev", "nofail", "noauto"]
+    if nfs_version != "auto":
+        options.append(f"vers={nfs_version}")
+    if automount:
+        options += ["x-systemd.automount", "x-systemd.idle-timeout=10min", "x-systemd.device-timeout=15s", "x-systemd.mount-timeout=45s"]
+    entry = f"{fstab_escape(source)} {fstab_escape(target)} nfs {','.join(options)} 0 0"
+    record = make_share_record(
+        "nfs", source, target, automount=automount, verify=verify, version=nfs_version,
+        fstab_entry=entry,
+    )
+    progress(0.55, "Writing the persistent mount configuration")
+    backup = append_managed_block(record["id"], "nfs", entry)
+    try:
+        add_state_share(record)
+        if verify:
+            progress(0.8, "Mounting and verifying the new share")
+            mount_target(target)
+    except Exception:
+        unmount_target(target)
+        restore_fstab(backup)
+        state = load_state()
+        state["shares"] = [item for item in state["shares"] if item.get("id") != record["id"]]
+        save_state(state)
+        raise
+    progress(1.0, "NFS share added")
+    result("share_added", public_share(record))
+    summary(True, f"NFS share added at {target}.")
+
+
+def credential_path(server: str, share: str) -> Path:
+    digest = hashlib.sha256(f"{server}\0{share}".encode()).hexdigest()[:16]
+    return CREDENTIAL_DIR / f"cifs-{digest}.credentials"
+
+
+def write_credentials(path: Path, username: str, password: str, domain: str) -> None:
+    for field, value in (("username", username), ("password", password), ("domain", domain)):
+        if "\n" in value or "\r" in value:
+            raise MountyError(f"CIFS {field} cannot contain a line break.")
+    lines = [f"username={username}", f"password={password}"]
+    if domain:
+        lines.append(f"domain={domain}")
+    atomic_write(path, "\n".join(lines) + "\n", 0o600)
+    log(f"Stored credentials securely at {path}")
+
+
+def action_add_cifs(payload: dict[str, Any]) -> None:
+    require_dependencies("cifs")
+    progress(0.05, "Validating SMB settings")
+    server = validate_host(payload.get("server"))
+    share = safe_text(payload.get("share"), "SMB share name", max_len=255).strip("/")
+    if not share or "/" in share:
+        raise MountyError("SMB share name must be one share name without slashes.")
+    target = validate_mount_target(payload.get("target"))
+    guest = bool_value(payload.get("guest"), False)
+    username = safe_text(payload.get("username"), "SMB username", required=not guest, max_len=512)
+    password = secret_text(payload.get("password"), "SMB password", required=False, max_len=4096)
+    domain = safe_text(payload.get("domain"), "SMB domain", required=False, max_len=255)
+    version = safe_text(payload.get("version") or "3.0", "SMB protocol version", max_len=16)
+    if version not in {"default", "2.0", "2.1", "3.0", "3.02", "3.1.1"}:
+        raise MountyError("Unsupported SMB version. Choose Default, 2.0, 2.1, 3.0, 3.02 or 3.1.1.")
+    automount = bool_value(payload.get("automount"), True)
+    verify = bool_value(payload.get("verify"), True)
+    source = f"//{server}/{share}"
+    ensure_unique(source, target)
+    uid, gid, _ = invoking_user()
+    prepare_target(target, uid, gid, True)
+    cred_file = credential_path(server, share)
+    previous_credentials = cred_file.read_bytes() if cred_file.exists() else None
+    if not guest:
+        write_credentials(cred_file, username, password, domain)
+    version_option = "" if version == "default" else f",vers={version}"
+    auth_option = "guest" if guest else f"credentials={cred_file}"
+    try:
+        if verify:
+            progress(0.25, "Testing the SMB credentials and share")
+            temporary_mount(
+                source,
+                "cifs",
+                f"{auth_option},ro,uid={uid},gid={gid},iocharset=utf8{version_option}",
+                35,
+            )
+    except Exception:
+        if not guest:
+            if previous_credentials is None:
+                cred_file.unlink(missing_ok=True)
+            else:
+                atomic_write(cred_file, previous_credentials, 0o600)
+        raise
+    options = [
+        auth_option, f"uid={uid}", f"gid={gid}", "file_mode=0664", "dir_mode=0775",
+        "iocharset=utf8", "_netdev", "nofail", "noauto",
+    ]
+    if version != "default":
+        options.append(f"vers={version}")
+    if automount:
+        options += ["x-systemd.automount", "x-systemd.idle-timeout=10min", "x-systemd.device-timeout=15s", "x-systemd.mount-timeout=45s"]
+    entry = f"{fstab_escape(source)} {fstab_escape(target)} cifs {','.join(options)} 0 0"
+    record = make_share_record(
+        "cifs", source, target, automount=automount, verify=verify,
+        credential_file=str(cred_file) if not guest else "", username=username if not guest else "guest",
+        domain=domain, version=version, guest=guest, uid=uid, gid=gid, fstab_entry=entry,
+    )
+    progress(0.55, "Writing the persistent mount configuration")
+    backup = append_managed_block(record["id"], "cifs", entry)
+    try:
+        add_state_share(record)
+        if verify:
+            progress(0.8, "Mounting and verifying the new share")
+            mount_target(target)
+    except Exception:
+        unmount_target(target)
+        restore_fstab(backup)
+        state = load_state()
+        state["shares"] = [item for item in state["shares"] if item.get("id") != record["id"]]
+        save_state(state)
+        if not guest:
+            if previous_credentials is None:
+                cred_file.unlink(missing_ok=True)
+            else:
+                atomic_write(cred_file, previous_credentials, 0o600)
+        raise
+    progress(1.0, "SMB share added")
+    result("share_added", public_share(record))
+    summary(True, f"SMB share added at {target}.")
+
+
+def enable_iscsi_services() -> None:
+    run_command(["systemctl", "enable", "--now", "iscsid.service"], timeout=60, check=False)
+    run_command(["systemctl", "start", "iscsi.service"], timeout=60, check=False)
+
+
+def parse_discovery(output: str) -> list[dict[str, str]]:
+    targets: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) < 2:
+            continue
+        portal, iqn = fields[0], fields[-1]
+        key = (portal, iqn)
+        if key not in seen:
+            targets.append({"portal": portal, "iqn": iqn})
+            seen.add(key)
+    return targets
+
+
+def action_iscsi_discover(payload: dict[str, Any]) -> None:
+    require_dependencies("iscsi")
+    portal = safe_text(payload.get("portal"), "iSCSI portal", max_len=512)
+    progress(0.1, "Starting iSCSI services")
+    enable_iscsi_services()
+    progress(0.35, "Discovering iSCSI targets")
+    completed = run_command(["iscsiadm", "-m", "discovery", "-t", "sendtargets", "-p", portal], timeout=45)
+    targets = parse_discovery(completed.stdout)
+    if not targets:
+        raise MountyError(f"No iSCSI targets were discovered at {portal}.")
+    result("iscsi_targets", targets)
+    progress(1.0, "Discovery complete")
+    summary(True, f"Discovered {len(targets)} iSCSI target(s).")
+
+
+def iscsi_paths_for_iqn(iqn: str) -> list[Path]:
+    patterns = [f"/dev/disk/by-path/*-iscsi-{glob.escape(iqn)}-lun-*", f"/dev/disk/by-path/*iscsi-{glob.escape(iqn)}*"]
+    paths: list[Path] = []
+    seen: set[str] = set()
+    for pattern in patterns:
+        for raw in glob.glob(pattern):
+            real = os.path.realpath(raw)
+            if real not in seen:
+                seen.add(real)
+                paths.append(Path(raw))
+    return paths
+
+
+def login_iscsi(portal: str, iqn: str, automatic: bool) -> None:
+    startup = "automatic" if automatic else "manual"
+    run_command(["iscsiadm", "-m", "node", "-T", iqn, "-p", portal, "--op", "update", "-n", "node.startup", "-v", startup], timeout=30)
+    completed = run_command(["iscsiadm", "-m", "node", "-T", iqn, "-p", portal, "--login"], timeout=45, check=False)
+    combined = completed.stdout.lower()
+    if completed.returncode != 0 and "already present" not in combined and "already exists" not in combined:
+        raise MountyError(f"Unable to log in to iSCSI target {iqn}.")
+    run_command(["udevadm", "settle"], timeout=20, check=False, stream=False)
+
+
+def enumerate_iscsi_filesystems(iqn: str) -> list[dict[str, Any]]:
+    deadline = time.monotonic() + 25
+    paths: list[Path] = []
+    while time.monotonic() < deadline:
+        paths = iscsi_paths_for_iqn(iqn)
+        if paths:
+            break
+        time.sleep(1)
+    devices: dict[str, dict[str, Any]] = {}
+    for by_path in paths:
+        real = os.path.realpath(by_path)
+        completed = run_command(
+            ["lsblk", "--json", "--paths", "--output", "PATH,TYPE,SIZE,FSTYPE,UUID,LABEL,MOUNTPOINTS", real],
+            timeout=15,
+            check=False,
+            stream=False,
+        )
+        if completed.returncode != 0:
+            continue
+        try:
+            tree = json.loads(completed.stdout).get("blockdevices", [])
+        except json.JSONDecodeError:
+            continue
+
+        def walk(items: Iterable[dict[str, Any]]) -> None:
+            for item in items:
+                path = item.get("path")
+                filesystem = item.get("fstype")
+                fs_uuid = item.get("uuid")
+                unsupported = {
+                    "swap", "crypto_LUKS", "LVM2_member", "linux_raid_member",
+                    "zfs_member", "bcache", "ceph_bluestore",
+                }
+                if path and filesystem and fs_uuid and filesystem not in unsupported:
+                    devices[path] = {
+                        "path": path,
+                        "by_path": str(by_path),
+                        "type": item.get("type", ""),
+                        "size": item.get("size", ""),
+                        "fstype": filesystem,
+                        "uuid": fs_uuid,
+                        "label": item.get("label") or "",
+                        "mountpoints": [value for value in (item.get("mountpoints") or []) if value],
+                    }
+                walk(item.get("children") or [])
+        walk(tree)
+    return sorted(devices.values(), key=lambda item: item["path"])
+
+
+def action_iscsi_devices(payload: dict[str, Any]) -> None:
+    require_dependencies("iscsi")
+    portal = safe_text(payload.get("portal"), "iSCSI portal", max_len=512)
+    iqn = safe_text(payload.get("iqn"), "iSCSI target IQN", max_len=512)
+    progress(0.1, "Logging in to the selected iSCSI target")
+    enable_iscsi_services()
+    login_iscsi(portal, iqn, False)
+    progress(0.5, "Looking for existing filesystems")
+    devices = enumerate_iscsi_filesystems(iqn)
+    if not devices:
+        raise MountyError("No existing filesystem with a UUID was found on the selected target. Mounty never formats disks.")
+    result("iscsi_devices", devices)
+    progress(1.0, "Filesystem scan complete")
+    summary(True, f"Found {len(devices)} mountable filesystem(s).")
+
+
+def action_add_iscsi(payload: dict[str, Any]) -> None:
+    require_dependencies("iscsi")
+    portal = safe_text(payload.get("portal"), "iSCSI portal", max_len=512)
+    iqn = safe_text(payload.get("iqn"), "iSCSI target IQN", max_len=512)
+    device = safe_text(payload.get("device"), "iSCSI filesystem device", max_len=1024)
+    requested_uuid = safe_text(payload.get("uuid"), "iSCSI filesystem UUID", max_len=256)
+    target = validate_mount_target(payload.get("target"))
+    automount = bool_value(payload.get("automount"), True)
+    verify = bool_value(payload.get("verify"), True)
+    progress(0.1, "Validating the selected iSCSI filesystem")
+    enable_iscsi_services()
+    login_iscsi(portal, iqn, automount)
+    available = enumerate_iscsi_filesystems(iqn)
+    selected = next((item for item in available if item.get("uuid") == requested_uuid), None)
+    if selected is None:
+        selected = next((item for item in available if item["path"] == device or item["by_path"] == device), None)
+    if selected is None:
+        raise MountyError("The selected device is no longer associated with the chosen iSCSI target.")
+    active_mounts = [item for item in selected.get("mountpoints", []) if item]
+    if active_mounts and target not in active_mounts:
+        raise MountyError(
+            "The selected filesystem is already mounted at: " + ", ".join(active_mounts)
+        )
+    fs_uuid = selected["uuid"]
+    fstype = selected["fstype"]
+    source = f"UUID={fs_uuid}"
+    ensure_unique(source, target)
+    uid, gid, _ = invoking_user()
+    prepare_target(target, uid, gid, False)
+    options = [
+        "defaults", "_netdev", "nofail", "noauto",
+        "x-systemd.requires=iscsid.service",
+        "x-systemd.requires=iscsi.service",
+        "x-systemd.after=network-online.target",
+        "x-systemd.after=iscsid.service",
+        "x-systemd.after=iscsi.service",
+    ]
+    if automount:
+        options += ["x-systemd.automount", "x-systemd.device-timeout=45s", "x-systemd.mount-timeout=60s"]
+    entry = f"{source} {fstab_escape(target)} {fstype} {','.join(options)} 0 2"
+    record = make_share_record(
+        "iscsi", source, target, automount=automount, verify=verify, portal=portal, iqn=iqn,
+        uuid=fs_uuid, fstype=fstype, device=selected["path"], label=selected.get("label", ""),
+        fstab_entry=entry,
+    )
+    progress(0.55, "Writing the persistent mount configuration")
+    backup = append_managed_block(record["id"], "iscsi", entry)
+    try:
+        add_state_share(record)
+        if verify:
+            progress(0.8, "Mounting and verifying the selected filesystem")
+            mount_target(target, 60)
+    except Exception:
+        unmount_target(target)
+        restore_fstab(backup)
+        state = load_state()
+        state["shares"] = [item for item in state["shares"] if item.get("id") != record["id"]]
+        save_state(state)
+        raise
+    progress(1.0, "iSCSI filesystem added")
+    result("share_added", public_share(record))
+    summary(True, f"iSCSI filesystem added at {target}.")
+
+
+def block_present(share_id: str) -> bool:
+    marker = f"{BLOCK_BEGIN}{share_id} "
+    try:
+        return any(line.startswith(marker) for line in FSTAB.read_text(encoding="utf-8").splitlines())
+    except OSError:
+        return False
+
+
+def is_mounted(target: str) -> bool:
+    return run_command(["findmnt", "--mountpoint", target], timeout=10, check=False, stream=False).returncode == 0
+
+
+def public_share(record: dict[str, Any]) -> dict[str, Any]:
+    safe = {key: value for key, value in record.items() if key not in {"password"}}
+    target = str(record.get("target", ""))
+    safe["mounted"] = is_mounted(target) if target else False
+    safe["fstab_present"] = block_present(str(record.get("id", "")))
+    return safe
+
+
+def action_inventory(_: dict[str, Any]) -> None:
+    require_dependencies()
+    shares = [public_share(item) for item in load_state()["shares"]]
+    sessions: list[str] = []
+    if command_exists("iscsiadm"):
+        completed = run_command(["iscsiadm", "-m", "session"], timeout=15, check=False, stream=False)
+        if completed.returncode == 0:
+            sessions = [line for line in completed.stdout.splitlines() if line.strip()]
+    result("inventory", {"shares": shares, "iscsi_sessions": sessions})
+    summary(True, f"Found {len(shares)} Mounty-managed share(s).")
+
+
+def find_share(payload: dict[str, Any]) -> dict[str, Any]:
+    share_id = safe_text(payload.get("id"), "Share ID", max_len=64)
+    match = next((item for item in load_state()["shares"] if item.get("id") == share_id), None)
+    if match is None:
+        raise MountyError("The selected Mounty share no longer exists.")
+    return match
+
+
+def ensure_iscsi_session(record: dict[str, Any]) -> None:
+    if record.get("type") != "iscsi":
+        return
+    enable_iscsi_services()
+    login_iscsi(str(record["portal"]), str(record["iqn"]), bool(record.get("automount", True)))
+
+
+def action_mount(payload: dict[str, Any]) -> None:
+    record = find_share(payload)
+    ensure_iscsi_session(record)
+    mount_target(str(record["target"]), 60)
+    result("share_updated", public_share(record))
+    summary(True, f"Mounted {record['target']}.")
+
+
+def action_unmount(payload: dict[str, Any]) -> None:
+    record = find_share(payload)
+    unmount_target(str(record["target"]))
+    result("share_updated", public_share(record))
+    summary(True, f"Unmounted {record['target']}.")
+
+
+def action_remove(payload: dict[str, Any]) -> None:
+    record = find_share(payload)
+    target = str(record["target"])
+    progress(0.15, "Unmounting the share")
+    unmount_target(target)
+    progress(0.45, "Removing the persistent configuration")
+    previous_state = load_state()
+    backup = remove_managed_block(str(record["id"]))
+    try:
+        removed = remove_state_share(str(record["id"]))
+        if removed.get("type") == "cifs" and removed.get("credential_file"):
+            credential = Path(str(removed["credential_file"]))
+            still_used = any(item.get("credential_file") == str(credential) for item in load_state()["shares"])
+            if not still_used:
+                credential.unlink(missing_ok=True)
+        if bool_value(payload.get("remove_folder"), False):
+            try:
+                Path(target).rmdir()
+                log(f"Removed empty mount folder: {target}")
+            except OSError:
+                log(f"Kept mount folder because it is not empty: {target}", "warning")
+    except Exception:
+        restore_fstab(backup)
+        save_state(previous_state)
+        raise
+    progress(1.0, "Share removed")
+    result("share_removed", {"id": record["id"]})
+    summary(True, f"Removed the Mounty configuration for {target}.")
+
+
+def host_from_source(record: dict[str, Any]) -> str | None:
+    source = str(record.get("source", ""))
+    if record.get("type") == "nfs":
+        host = source.rsplit(":", 1)[0]
+        return host.strip("[]")
+    if record.get("type") == "cifs":
+        return source.removeprefix("//").split("/", 1)[0]
+    return None
+
+
+def tcp_check(host: str, ports: list[int]) -> tuple[bool, str]:
+    try:
+        addresses = socket.getaddrinfo(host, None)
+    except socket.gaierror as exc:
+        return False, f"Cannot resolve {host}: {exc}"
+    unique_hosts = list(dict.fromkeys(item[4][0] for item in addresses))
+    for address in unique_hosts:
+        for port in ports:
+            family = socket.AF_INET6 if ":" in address else socket.AF_INET
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            sock.settimeout(3)
+            try:
+                sock.connect((address, port))
+                return True, f"{host}:{port} is reachable"
+            except OSError:
+                pass
+            finally:
+                sock.close()
+    return False, f"No expected service port responded on {host}"
+
+
+def diagnose_one(record: dict[str, Any], repair: bool) -> dict[str, Any]:
+    checks: list[dict[str, Any]] = []
+    share_id = str(record.get("id", ""))
+    target = str(record.get("target", ""))
+
+    def add(name: str, ok: bool, detail: str, repaired: bool = False) -> None:
+        checks.append({"name": name, "ok": ok, "detail": detail, "repaired": repaired})
+        log(f"{target}: {name}: {detail}", "success" if ok else "warning")
+
+    present = block_present(share_id)
+    repaired_fstab = False
+    fstab_detail = "Managed fstab block is present" if present else "Managed fstab block is missing"
+    if not present and repair:
+        backup: Path | None = None
+        try:
+            entry = record_fstab_entry(record)
+            ensure_unique(str(record.get("source", "")), target)
+            backup = append_managed_block(share_id, str(record.get("type", "unknown")), entry)
+            record["fstab_entry"] = entry
+            replace_state_share(record)
+            present = True
+            repaired_fstab = True
+            fstab_detail = "Managed fstab block was restored from Mounty state"
+        except Exception as exc:
+            if backup is not None:
+                restore_fstab(backup)
+            fstab_detail = f"Unable to restore managed fstab block: {exc}"
+    add("fstab", present, fstab_detail, repaired_fstab)
+    folder = Path(target)
+    folder_ok = folder.is_dir()
+    repaired_folder = False
+    uid, gid, _ = invoking_user()
+    if not folder_ok and repair:
+        prepare_target(target, uid, gid, record.get("type") == "cifs")
+        folder_ok = True
+        repaired_folder = True
+    add("mount folder", folder_ok, "Mount folder exists" if folder_ok else "Mount folder is missing", repaired_folder)
+
+    mounted_before = is_mounted(target) if folder_ok else False
+    if folder_ok and not mounted_before:
+        expected_mode = 0o775 if record.get("type") == "cifs" else 0o755
+        metadata = folder.stat()
+        mode_ok = stat.S_IMODE(metadata.st_mode) == expected_mode
+        owner_ok = True
+        if record.get("type") == "cifs":
+            owner_ok = metadata.st_uid == int(record.get("uid", uid)) and metadata.st_gid == int(record.get("gid", gid))
+        repaired_permissions = False
+        if repair and (not mode_ok or not owner_ok):
+            os.chmod(folder, expected_mode)
+            if record.get("type") == "cifs":
+                os.chown(folder, int(record.get("uid", uid)), int(record.get("gid", gid)))
+            mode_ok = owner_ok = True
+            repaired_permissions = True
+        add(
+            "folder permissions",
+            mode_ok and owner_ok,
+            f"Mount folder permissions are {expected_mode:04o}" if mode_ok and owner_ok else "Mount folder permissions or ownership do not match the managed configuration",
+            repaired_permissions,
+        )
+
+    if record.get("type") == "cifs" and not record.get("guest"):
+        credential = Path(str(record.get("credential_file", "")))
+        cred_ok = credential.is_file()
+        repaired_cred = False
+        if cred_ok:
+            mode = stat.S_IMODE(credential.stat().st_mode)
+            if mode != 0o600 and repair:
+                os.chmod(credential, 0o600)
+                mode = 0o600
+                repaired_cred = True
+            cred_ok = mode == 0o600
+            detail = f"Credential file mode is {mode:04o}" if cred_ok else f"Credential file has unsafe mode {mode:04o}"
+        else:
+            detail = "Credential file is missing"
+        add("credentials", cred_ok, detail, repaired_cred)
+
+    host = host_from_source(record)
+    if host:
+        ports = [2049] if record.get("type") == "nfs" else [445]
+        ok, detail = tcp_check(host, ports)
+        add("server", ok, detail)
+    elif record.get("type") == "iscsi":
+        portal = str(record.get("portal", ""))
+        host_part = portal
+        port = 3260
+        if portal.startswith("[") and "]:" in portal:
+            host_part, raw_port = portal[1:].split("]:", 1)
+            port = int(raw_port) if raw_port.isdigit() else 3260
+        elif portal.count(":") == 1:
+            host_part, raw_port = portal.rsplit(":", 1)
+            port = int(raw_port) if raw_port.isdigit() else 3260
+        ok, detail = tcp_check(host_part, [port])
+        add("portal", ok, detail)
+        session_output = run_command(["iscsiadm", "-m", "session"], timeout=15, check=False, stream=False)
+        session_active = session_output.returncode == 0 and str(record.get("iqn", "")) in session_output.stdout
+        repaired_session = False
+        session_detail = "Target login is active" if session_active else "Target login is not active"
+        if repair and not session_active:
+            try:
+                ensure_iscsi_session(record)
+                check_session = run_command(["iscsiadm", "-m", "session"], timeout=15, check=False, stream=False)
+                session_active = check_session.returncode == 0 and str(record.get("iqn", "")) in check_session.stdout
+                repaired_session = session_active
+                session_detail = "Target login was restored" if session_active else "Login command completed, but the target session is still unavailable"
+            except Exception as exc:  # continue with remaining shares
+                session_detail = str(exc)
+        add("iSCSI session", session_active, session_detail, repaired_session)
+
+    mounted = is_mounted(target)
+    repaired_mount = False
+    mount_detail = "Share is mounted" if mounted else "Share is not mounted"
+    if not mounted and repair and present and folder_ok:
+        try:
+            ensure_iscsi_session(record)
+            mount_target(target, 60)
+            mounted = True
+            repaired_mount = True
+            mount_detail = "Share was mounted successfully"
+        except Exception as exc:  # finite failure, never abort the diagnostic loop
+            mount_detail = f"Repair failed: {exc}"
+    add("mount", mounted, mount_detail, repaired_mount)
+    return {
+        "id": share_id,
+        "type": record.get("type"),
+        "source": record.get("source"),
+        "target": target,
+        "ok": all(item["ok"] for item in checks),
+        "checks": checks,
+    }
+
+
+def action_diagnose(payload: dict[str, Any]) -> None:
+    require_dependencies()
+    repair = bool_value(payload.get("repair"), False)
+    reports: list[dict[str, Any]] = []
+    state_error = ""
+    try:
+        records = list(load_state()["shares"])
+    except MountyError as exc:
+        records = []
+        state_error = str(exc)
+    verify = run_command(["findmnt", "--verify", "--verbose", "--tab-file", str(FSTAB)], timeout=30, check=False, stream=True)
+    state_ok = not state_error and STATE_FILE.is_file()
+    system_checks = [
+        {"name": "fstab validation", "ok": verify.returncode == 0, "detail": "fstab passed validation" if verify.returncode == 0 else "fstab contains an error; review Activity output", "repaired": False},
+        {
+            "name": "Mounty state",
+            "ok": state_ok,
+            "detail": "Mounty state database is present and valid" if state_ok else (state_error or "Mounty state database is missing"),
+            "repaired": False,
+        },
+    ]
+    reports.append({
+        "id": "system", "type": "system", "source": str(FSTAB), "target": "Host configuration",
+        "ok": all(item["ok"] for item in system_checks), "checks": system_checks,
+    })
+    total = max(len(records), 1)
+    for index, record in enumerate(records):
+        progress(index / total, f"Checking {record.get('target', 'share')}")
+        try:
+            reports.append(diagnose_one(record, repair))
+        except Exception as exc:  # a single broken share must not trap or abort the job
+            log(f"Diagnostic failure for {record.get('target', 'unknown')}: {exc}", "error")
+            reports.append({
+                "id": record.get("id"), "type": record.get("type"), "source": record.get("source"),
+                "target": record.get("target"), "ok": False,
+                "checks": [{"name": "diagnostic", "ok": False, "detail": str(exc), "repaired": False}],
+            })
+    failed = sum(1 for report in reports if not report["ok"])
+    share_count = len(records)
+    result("diagnostics", {"repair": repair, "reports": reports, "failed": failed})
+    progress(1.0, "Diagnostics complete")
+    if failed:
+        summary(
+            False,
+            f"Diagnostics finished. {failed} check group(s) still need attention across {share_count} managed share(s).",
+            completed=True,
+        )
+    else:
+        summary(True, f"Diagnostics completed successfully for {share_count} managed share(s).")
+
+
+def dispatch(action: str, payload: dict[str, Any]) -> None:
+    actions = {
+        "status": action_status,
+        "install-dependencies": install_dependencies,
+        "nfs-discover": action_nfs_discover,
+        "add-nfs": action_add_nfs,
+        "cifs-discover": action_cifs_discover,
+        "add-cifs": action_add_cifs,
+        "iscsi-discover": action_iscsi_discover,
+        "iscsi-devices": action_iscsi_devices,
+        "add-iscsi": action_add_iscsi,
+        "inventory": action_inventory,
+        "mount": action_mount,
+        "unmount": action_unmount,
+        "remove": action_remove,
+        "diagnose": action_diagnose,
+    }
+    handler = actions.get(action)
+    if handler is None:
+        raise MountyError(f"Unsupported action: {action}")
+    handler(payload)
+
+
+def main() -> int:
+    enable_parent_death_signal()
+    signal.signal(signal.SIGTERM, cancellation_handler)
+    signal.signal(signal.SIGINT, cancellation_handler)
+    action = sys.argv[1] if len(sys.argv) > 1 else ""
+    if action in {"--version", "version"}:
+        print(VERSION)
+        return 0
+    payload = read_payload()
+    if action == "status":
+        dispatch(action, payload)
+        return 0
+    require_root()
+    ensure_layout()
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with LOCK_FILE.open("a+", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise MountyError("Another Mounty host operation is already running.") from exc
+        dispatch(action, payload)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except MountyError as exc:
+        log(str(exc), "error")
+        summary(False, str(exc))
+        raise SystemExit(getattr(exc, "returncode", 1))
+    except KeyboardInterrupt:
+        log("Operation cancelled.", "warning")
+        summary(False, "Operation cancelled.")
+        raise SystemExit(130)
+    except Exception as exc:  # last-resort finite error boundary
+        log(f"Unexpected Mounty worker error: {exc}", "error")
+        summary(False, "An unexpected Mounty worker error occurred.")
+        raise SystemExit(1)

@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+unset LD_LIBRARY_PATH LD_PRELOAD PYTHONHOME PYTHONPATH GI_TYPELIB_PATH GIO_EXTRA_MODULES GTK_PATH
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+[ "$(id -u)" -eq 0 ] || { echo "This uninstaller must run as root." >&2; exit 1; }
+systemctl stop mountyd.service 2>/dev/null || true
+rm -rf /usr/libexec/mounty
+rm -f /usr/share/dbus-1/system-services/io.pmhs.Mounty.Service.service
+rm -f /usr/share/dbus-1/system.d/io.pmhs.Mounty.Service.conf
+rm -f /usr/share/polkit-1/actions/io.pmhs.Mounty.policy
+rm -f /usr/lib/systemd/system/mountyd.service /lib/systemd/system/mountyd.service
+systemctl daemon-reload
+printf 'Mounty system service removed. Existing /etc/mounty and fstab entries were kept.\n'

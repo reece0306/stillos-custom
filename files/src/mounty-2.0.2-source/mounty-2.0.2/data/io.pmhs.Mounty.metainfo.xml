@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.pmhs.Mounty</id>
+  <name>Mounty</name>
+  <summary>Discover and manage persistent Linux network storage</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="au.pmhs">
+    <name>PM Home Solutions</name>
+  </developer>
+  <description>
+    <p>Mounty is a graphical manager for NFS, SMB/CIFS and iSCSI storage.</p>
+    <p>It discovers remote exports and targets, creates safe mount folders, writes validated managed blocks to /etc/fstab, controls mounts and performs bounded diagnostics and repairs.</p>
+  </description>
+  <launchable type="desktop-id">io.pmhs.Mounty.desktop</launchable>
+  <content_rating type="oars-1.1"/>
+  <url type="homepage">https://pmhs.au</url>
+  <releases>
+    <release version="2.0.2" date="2026-07-21">
+      <description>
+        <p>Fixes libadwaita dynamic-content criticals and uses stable content hosts for share and diagnostic results.</p>
+      </description>
+    </release>
+    <release version="2.0.1" date="2026-07-21">
+      <description>
+        <p>Fixes distribution detection under strict Bash nounset mode and adds executable installer regression tests.</p>
+      </description>
+    </release>
+    <release version="2.0.0" date="2026-07-21">
+      <description>
+        <p>Rebuilt with GTK 4, libadwaita, a polkit-authorized system D-Bus service, NFS and SMB discovery, and finite background jobs.</p>
+      </description>
+    </release>
+  </releases>
+</component>

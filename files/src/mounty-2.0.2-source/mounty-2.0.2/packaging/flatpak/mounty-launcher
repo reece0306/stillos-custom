@@ -1,0 +1,4 @@
+#!/bin/sh
+export PYTHONPATH=/app/lib/mounty
+export MOUNTY_DATA_DIR=/app/share/mounty
+exec python3 -m mounty "$@"

@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=io.pmhs.Mounty.Service
+Exec=/usr/libexec/mounty/mountyd
+User=root
+SystemdService=mountyd.service

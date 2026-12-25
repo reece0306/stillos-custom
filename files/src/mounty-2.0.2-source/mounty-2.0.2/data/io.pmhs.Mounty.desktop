@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Mounty
+GenericName=Network Storage Manager
+Comment=Discover, mount and repair NFS, SMB/CIFS and iSCSI storage
+Exec=mounty
+Icon=io.pmhs.Mounty
+Terminal=false
+Categories=System;
+Keywords=NFS;SMB;CIFS;iSCSI;NAS;mount;storage;fstab;
+StartupNotify=true
+DBusActivatable=false

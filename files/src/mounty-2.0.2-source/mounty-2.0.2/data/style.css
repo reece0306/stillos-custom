@@ -1,0 +1,57 @@
+.mounty-sidebar {
+  background: alpha(@window_fg_color, 0.025);
+}
+
+.navigation-sidebar row {
+  border-radius: 12px;
+  margin: 2px 0;
+}
+
+.navigation-sidebar row:selected {
+  background: alpha(@accent_bg_color, 0.16);
+  color: @accent_fg_color;
+}
+
+.mounty-hero {
+  border-radius: 22px;
+  padding: 26px;
+  background: linear-gradient(135deg,
+    alpha(@accent_bg_color, 0.22),
+    alpha(@accent_bg_color, 0.06));
+  border: 1px solid alpha(@accent_bg_color, 0.28);
+  box-shadow: 0 10px 30px alpha(black, 0.08);
+}
+
+.mounty-log-frame {
+  border-radius: 16px;
+  background: alpha(@window_fg_color, 0.035);
+  border: 1px solid alpha(@window_fg_color, 0.08);
+}
+
+.mounty-status-mounted,
+.mounty-status-offline {
+  border-radius: 999px;
+  padding: 5px 11px;
+  font-weight: 700;
+  font-size: 0.86em;
+}
+
+.mounty-status-mounted {
+  color: @success_color;
+  background: alpha(@success_color, 0.13);
+}
+
+.mounty-status-offline {
+  color: @warning_color;
+  background: alpha(@warning_color, 0.13);
+}
+
+.success {
+  color: @success_color;
+  font-weight: 600;
+}
+
+textview {
+  font-family: monospace;
+  font-feature-settings: "tnum" 1;
+}

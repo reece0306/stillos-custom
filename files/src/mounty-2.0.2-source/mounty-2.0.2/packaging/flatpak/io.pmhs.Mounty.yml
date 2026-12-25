@@ -1,0 +1,25 @@
+app-id: io.pmhs.Mounty
+runtime: org.gnome.Platform
+runtime-version: '50'
+sdk: org.gnome.Sdk
+command: mounty
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --system-talk-name=io.pmhs.Mounty.Service
+modules:
+  - name: mounty
+    buildsystem: simple
+    build-commands:
+      - install -d /app/lib/mounty /app/bin /app/share/mounty /app/share/applications /app/share/metainfo /app/share/icons/hicolor/scalable/apps /app/share/icons/hicolor/symbolic/apps
+      - cp -a src/mounty /app/lib/mounty/mounty
+      - install -Dm644 data/style.css /app/share/mounty/style.css
+      - install -Dm644 data/io.pmhs.Mounty.desktop /app/share/applications/io.pmhs.Mounty.desktop
+      - install -Dm644 data/io.pmhs.Mounty.metainfo.xml /app/share/metainfo/io.pmhs.Mounty.metainfo.xml
+      - install -Dm644 data/icons/hicolor/scalable/apps/io.pmhs.Mounty.svg /app/share/icons/hicolor/scalable/apps/io.pmhs.Mounty.svg
+      - install -Dm644 data/icons/hicolor/symbolic/apps/io.pmhs.Mounty-symbolic.svg /app/share/icons/hicolor/symbolic/apps/io.pmhs.Mounty-symbolic.svg
+      - install -Dm755 packaging/flatpak/mounty-launcher /app/bin/mounty
+    sources:
+      - type: dir
+        path: ../..

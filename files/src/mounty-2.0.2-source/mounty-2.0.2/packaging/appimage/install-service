@@ -1,0 +1,40 @@
+#!/bin/sh
+set -eu
+unset LD_LIBRARY_PATH LD_PRELOAD PYTHONHOME PYTHONPATH TCL_LIBRARY TK_LIBRARY
+unset GI_TYPELIB_PATH GIO_EXTRA_MODULES GTK_PATH QT_PLUGIN_PATH QT_QPA_PLATFORM_PLUGIN_PATH
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+PAYLOAD="${1:-}"
+[ "$(id -u)" -eq 0 ] || { echo "This installer must run as root." >&2; exit 1; }
+[ -d "$PAYLOAD/daemon" ] || { echo "Invalid Mounty service payload." >&2; exit 1; }
+
+if ! python3 - <<'PYTEST' >/dev/null 2>&1
+import gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio
+PYTEST
+then
+    . /etc/os-release
+    all="${ID:-} ${ID_LIKE:-}"
+    case "$all" in
+        *arch*|*cachyos*|*manjaro*) pacman -S --needed --noconfirm python python-gobject polkit ;;
+        *fedora*|*rhel*|*nobara*) dnf install -y python3 python3-gobject polkit ;;
+        *debian*|*ubuntu*) DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-gi policykit-1 ;;
+        *) echo "Install Python 3, PyGObject/Gio and polkit, then run this command again." >&2; exit 1 ;;
+    esac
+fi
+
+install -d -m 0755 /usr/libexec/mounty
+install -o root -g root -m 0755 "$PAYLOAD/daemon/mountyd" /usr/libexec/mounty/mountyd
+install -o root -g root -m 0755 "$PAYLOAD/daemon/mounty-worker" /usr/libexec/mounty/mounty-worker
+install -D -o root -g root -m 0644 "$PAYLOAD/daemon/io.pmhs.Mounty.Service.service" /usr/share/dbus-1/system-services/io.pmhs.Mounty.Service.service
+install -D -o root -g root -m 0644 "$PAYLOAD/daemon/io.pmhs.Mounty.Service.conf" /usr/share/dbus-1/system.d/io.pmhs.Mounty.Service.conf
+install -D -o root -g root -m 0644 "$PAYLOAD/daemon/io.pmhs.Mounty.policy" /usr/share/polkit-1/actions/io.pmhs.Mounty.policy
+systemd_dir=/usr/lib/systemd/system
+[ -d /lib/systemd/system ] && [ ! -d /usr/lib/systemd/system ] && systemd_dir=/lib/systemd/system
+install -D -o root -g root -m 0644 "$PAYLOAD/daemon/mountyd.service" "$systemd_dir/mountyd.service"
+systemctl daemon-reload
+systemctl restart mountyd.service 2>/dev/null || true
+printf 'Mounty system service 2.0.2 installed.\n'
+printf 'Storage packages can be installed from Mounty\047s Overview page.\n'

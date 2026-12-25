@@ -1,0 +1,26 @@
+[Unit]
+Description=Mounty network storage management service
+Documentation=file:/usr/share/doc/mounty/README.md
+After=dbus.service polkit.service
+
+[Service]
+Type=dbus
+BusName=io.pmhs.Mounty.Service
+ExecStart=/usr/libexec/mounty/mountyd
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=8s
+KillMode=mixed
+UMask=0077
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+
+[Install]
+Alias=dbus-io.pmhs.Mounty.Service.service

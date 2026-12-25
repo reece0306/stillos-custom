@@ -70,9 +70,8 @@ modules:
   - type: gschema-overrides
   
 # Install Mounty
-  - type: dnf
-    install:
-      packages:
-        - mounty-1.0.2-1.fc42.noarch.rpm
-        
+  - type: script
+    scripts: 
+      - install-mounty.sh
+    
   - type: signing # this sets up the proper policy & signing files for signed images to work fully
