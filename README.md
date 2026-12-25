@@ -1,6 +1,6 @@
 # Customized stillOS &nbsp; [![bluebuild build badge](https://github.com/blue-build/template/actions/workflows/build.yml/badge.svg)](https://github.com/blue-build/template/actions/workflows/build.yml)
 
-stillOS with personal enhancements applied. Credits to jayashankarvr for rlm, and erhanzeyrek for gnome-wifi-hotspot.
+stillOS with personal enhancements applied. Credits to jayashankarvr for rlm, erhanzeyrek for gnome-wifi-hotspot, and Project Bluefin for the systemd service.
 
 > [IMPORTANT NOTICE]  
 > This project is not endorsed by stillHQ in any way, shape, or form.
@@ -9,6 +9,7 @@ stillOS with personal enhancements applied. Credits to jayashankarvr for rlm, an
 * Resource Limit Manager (rlm) preinstalled
     + rlm-guard.service is also active by default on all users
 * gnome-wifi-hotspot preinstalled and activated by default.
+* Replaced zram-generator with zswap and the shrinker, using a systemd service from Bluefin to create the swapfile.
 
 ## Installation
 
