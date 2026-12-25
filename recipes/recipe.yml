@@ -12,22 +12,39 @@ image-version: latest # You can pin to a specific version of Fedora as well
 # module configuration, executed in order
 # you can include multiple instances of the same module
 modules:
+# Enable Pressure Stall Information for rlm to work and zswap to replace zram
   - type: kargs
     arch: x86_64
     kargs:
       - psi=1
+      - zswap.enabled=1
+  
+# remove zram-generator (default swap mode in stillOS) for the new swapfile to work
+  - type: dnf
+    remove:
+      auto-remove: false
+      packages:
+        - zram-generator
     
+# Currently copies files for swapfile
   - type: files
     files:
       - source: system
         destination: / # copies files/system/* (* means everything inside it) into your image's root folder /
         
+# Finish swapfile install
+  - type: script
+    scripts: 
+      - finish-swapfile-install.sh
+        
+# Get rlm rpm's
   - type: dnf
     install:
       packages:
         - https://github.com/jayashankarvr/rlm/releases/download/v0.2.10/rlm-0.2.10-1.x86_64.rpm
         - https://github.com/jayashankarvr/rlm/releases/download/v0.2.10/rlm-gtk-0.2.10-1.x86_64.rpm
         
+# setup rlm-guard service
   - type: systemd
     user:
       unmasked:
@@ -35,6 +52,7 @@ modules:
       enabled:
         - rlm-guard.service
         
+# Dependencies for gnome-wifi-hotspot
   - type: dnf
     install:
       packages:
@@ -45,9 +63,11 @@ modules:
         - python3-gobject
         - libadwaita
         
+# Runs the gnome-wifi-hotspot install script
   - type: script
     scripts: 
       - install-gnome-wifi-hotspot.sh
+# Setup gschema overrides to enable gnome-wifi-hotspot by default
   - type: gschema-overrides
         
   - type: signing # this sets up the proper policy & signing files for signed images to work fully
