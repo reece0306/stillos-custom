@@ -66,7 +66,7 @@ modules:
   - type: script
     scripts: 
       - install-gnome-wifi-hotspot.sh
-# Setup gschema overrides to enable gnome-wifi-hotspot by default
+# Setup gschema overrides to enable gnome-wifi-hotspot and change the layout to Cupertino
   - type: gschema-overrides
   
 # Install Mounty
