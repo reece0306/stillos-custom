@@ -20,11 +20,9 @@ modules:
       - zswap.enabled=1
   
 # remove zram-generator (default swap mode in stillOS) for the new swapfile to work
-  - type: dnf
-    remove:
-      auto-remove: false
-      packages:
-        - zram-generator
+  - type: script
+    scripts: 
+      - remove-zram.sh
     
 # Currently copies files for swapfile
   - type: files
