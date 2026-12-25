@@ -79,4 +79,13 @@ modules:
       unmasked:
         - mountyd.service
     
+# Alphabetical App Grid
+  - type: gnome-extensions
+    install:
+      - 4269 # Alphabetical App Grid
+        # https://extensions.gnome.org/extension/4269/alphabetical-app-grid/
+        # You can also specify PK ID number from the extension URL,
+        # if you encounter the scenario where there are multiple extensions with the same name.
+        # You don't need to look & search for this scenario, since module will automatically fail & inform you to put PK ID number instead
+    
   - type: signing # this sets up the proper policy & signing files for signed images to work fully
