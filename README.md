@@ -10,6 +10,11 @@ stillOS with personal enhancements applied. Credits to jayashankarvr for rlm, er
     + rlm-guard.service is also active by default on all users
 * gnome-wifi-hotspot preinstalled and activated by default.
 * Replaced zram-generator with zswap and the shrinker, using a systemd service from Bluefin to create the swapfile.
+* Preinstall Mounty for easier drive mounting
+* Cupertino (MacOS) theme is set as the default
+* Alphabetical App Grid
+* Mission Center with additional configuration prebaked
+* Warehouse (to manage Flatpak)
 
 ## Installation
 
