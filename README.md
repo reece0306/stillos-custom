@@ -10,6 +10,7 @@ stillOS with personal enhancements applied.
 * Stuart Hayhurst: Alphabetical App Grid
 * Mission Center Developers
 * Heliguy: Warehouse
+* jguece: Overview Seamless Zoom
 
 > [IMPORTANT NOTICE]  
 > This project is not endorsed by stillHQ in any way, shape, or form.
@@ -24,6 +25,7 @@ stillOS with personal enhancements applied.
 * Alphabetical App Grid
 * Mission Center with additional configuration prebaked
 * Warehouse (to manage Flatpak)
+* Overview Seamless Zoom (to remove background popping at the bottom)
 
 ## Installation
 
