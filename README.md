@@ -1,6 +1,15 @@
 # Customized stillOS &nbsp; [![bluebuild build badge](https://github.com/blue-build/template/actions/workflows/build.yml/badge.svg)](https://github.com/blue-build/template/actions/workflows/build.yml)
 
-stillOS with personal enhancements applied. Credits to jayashankarvr for rlm, erhanzeyrek for gnome-wifi-hotspot, and Project Bluefin for the systemd service.
+stillOS with personal enhancements applied. 
+
+## Credits
+* jayashankarvr: rlm
+* erhanzeyrek: gnome-wifi-hotspot
+* Project Bluefin: systemd service
+* peterfixit: Mounty
+* Stuart Hayhurst: Alphabetical App Grid
+* Mission Center Developers
+* Heliguy: Warehouse
 
 > [IMPORTANT NOTICE]  
 > This project is not endorsed by stillHQ in any way, shape, or form.
