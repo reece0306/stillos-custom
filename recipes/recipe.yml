@@ -79,7 +79,7 @@ modules:
       unmasked:
         - mountyd.service
     
-# Alphabetical App Grid
+# Alphabetical App Grid and Overview Seamless Zoom
   - type: gnome-extensions
     install:
       - 4269 # Alphabetical App Grid
@@ -87,6 +87,8 @@ modules:
         # You can also specify PK ID number from the extension URL,
         # if you encounter the scenario where there are multiple extensions with the same name.
         # You don't need to look & search for this scenario, since module will automatically fail & inform you to put PK ID number instead
+      - 10794 # Overview Seamless Zoom
+        # https://extensions.gnome.org/extension/10794/overview-seamless-zoom/
         
 # Prebake Mission Center and Warehouse
   - type: default-flatpaks
