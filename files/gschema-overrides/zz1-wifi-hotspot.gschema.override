@@ -1,2 +1,2 @@
 [org.gnome.shell:stillos]
-enabled-extensions=['gtk4-ding@smedius.gitlab.com', 'appindicatorsupport@rgcjonas.gmail.com', 'still-gnome-extension@stillhq.io', 'caffeine@patapon.info', 'wifi-hotspot@erhanzeyrek', 'dash-to-dock@micxgx.gmail.com', 'Move_Clock@rmy.pobox.com', 'AlphabeticalAppGrid@stuarthayhurst']
+enabled-extensions=['gtk4-ding@smedius.gitlab.com', 'appindicatorsupport@rgcjonas.gmail.com', 'still-gnome-extension@stillhq.io', 'caffeine@patapon.info', 'wifi-hotspot@erhanzeyrek', 'dash-to-dock@micxgx.gmail.com', 'Move_Clock@rmy.pobox.com', 'AlphabeticalAppGrid@stuarthayhurst', 'overview-seamless-zoom@jguece']
