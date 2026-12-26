@@ -11,6 +11,12 @@ stillOS with personal enhancements applied.
 * Mission Center Developers
 * Heliguy: Warehouse
 * jguece: Overview Seamless Zoom
+* JackHack96 and Digitalone1: EasyEffects Presets
+* Alexander Vanhee: Gradia and Gradia Capture
+* maniacx: Bluetooth Battery Meter and Budslink
+* andyholmes: GSConnect
+* Rafostar: PiP on top
+* Disk-MTH: Quick Settings Scroll
 
 > [IMPORTANT NOTICE]  
 > This project is not endorsed by stillHQ in any way, shape, or form.
@@ -18,14 +24,22 @@ stillOS with personal enhancements applied.
 ## Enhancements
 * Resource Limit Manager (rlm) preinstalled
     + rlm-guard.service is also active by default on all users
-* gnome-wifi-hotspot preinstalled and activated by default.
 * Replaced zram-generator with zswap and the shrinker, using a systemd service from Bluefin to create the swapfile.
 * Preinstall Mounty for easier drive mounting
-* Cupertino (MacOS) theme is set as the default
-* Alphabetical App Grid
 * Mission Center with additional configuration prebaked
 * Warehouse (to manage Flatpak)
+* Easy Effects with presets
+* Budslink (with the Bluetooth Battery Meter integration enabled)
+### GNOME Enhancements
+* Cupertino (MacOS) theme is set as the default
 * Overview Seamless Zoom (to remove background popping at the bottom)
+* Alphabetical App Grid
+* gnome-wifi-hotspot preinstalled and activated by default.
+* Gradia Capture
+* Bluetooth Battery Meter
+* GSConnect
+* PiP on top
+* Quick Settings Scroll
 
 ## Installation
 
