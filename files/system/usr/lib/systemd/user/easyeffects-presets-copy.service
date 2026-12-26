@@ -1,0 +1,15 @@
+[Unit]
+Description=Copy JackHack96 EasyEffects Presets to User Flatpak Directory
+After=default.target
+ConditionPathExists=/usr/share/easyeffects-presets
+ConditionPathExists=!%h/.var/app/com.github.wwmm.easyeffects/data/easyeffects/output/Laptop.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/mkdir -p %h/.var/app/com.github.wwmm.easyeffects/data/easyeffects/output %h/.var/app/com.github.wwmm.easyeffects/data/easyeffects/irs
+ExecStart=/usr/bin/cp -rn /usr/share/easyeffects/output/JackHack96/. %h/.var/app/com.github.wwmm.easyeffects/data/easyeffects/output/
+ExecStart=/usr/bin/cp -rn /usr/share/easyeffects/irs/JackHack96/. %h/.var/app/com.github.wwmm.easyeffects/data/easyeffects/irs/
+ExecStart=/usr/bin/cp -rn /usr/share/easyeffects/output/Digitalone1/. %h/.var/app/com.github.wwmm.easyeffects/data/easyeffects/output/
+
+[Install]
+WantedBy=default.target
