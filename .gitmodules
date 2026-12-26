@@ -1,0 +1,3 @@
+[submodule "files/system/usr/share/gnome-shell/extensions/gradia-integration@alexandervanhee.github.io"]
+	path = files/system/usr/share/gnome-shell/extensions/gradia-integration@alexandervanhee.github.io
+	url = https://github.com/AlexanderVanhee/gradia-capture
