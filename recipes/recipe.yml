@@ -90,7 +90,7 @@ modules:
       - 10794 # Overview Seamless Zoom
         # https://extensions.gnome.org/extension/10794/overview-seamless-zoom/
         
-# Prebake Mission Center and Warehouse
+# Prebake Mission Center, Warehouse, and EasyEffects
   - type: default-flatpaks
     configurations:
       - notify: false
@@ -100,6 +100,7 @@ modules:
         install:
           - io.missioncenter.MissionCenter
           - io.github.flattool.Warehouse
+          - com.github.wwmm.easyeffects
           
 # Additional setup for Mission Center
   - type: dnf
@@ -110,5 +111,10 @@ modules:
   - type: script
     scripts: 
       - mission-center-setup.sh
+      
+# Add JackHack96 EasyEffects Presets
+  - type: script
+    scripts: 
+      - jackhack96-install-presets.sh
     
   - type: signing # this sets up the proper policy & signing files for signed images to work fully
