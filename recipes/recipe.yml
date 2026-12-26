@@ -79,7 +79,7 @@ modules:
       unmasked:
         - mountyd.service
     
-# Alphabetical App Grid and Overview Seamless Zoom
+# Add GNOME Extensions
   - type: gnome-extensions
     install:
       - 4269 # Alphabetical App Grid
@@ -89,8 +89,13 @@ modules:
         # You don't need to look & search for this scenario, since module will automatically fail & inform you to put PK ID number instead
       - 10794 # Overview Seamless Zoom
         # https://extensions.gnome.org/extension/10794/overview-seamless-zoom/
+      - 6670 # Bluetooth Battery Meter
+        # https://extensions.gnome.org/extension/6670/bluetooth-battery-meter/
+      - 1319 # https://extensions.gnome.org/extension/1319/gsconnect/
+      - 4691 # https://extensions.gnome.org/extension/4691/pip-on-top/
+      - 10660 # https://extensions.gnome.org/extension/10660/quick-settings-scroll/
         
-# Prebake Mission Center, Warehouse, EasyEffects, and Gradia
+# Prebake Flatpaks
   - type: default-flatpaks
     configurations:
       - notify: false
@@ -98,10 +103,11 @@ modules:
         repo:
           title: Flathub (system)
         install:
-          - io.missioncenter.MissionCenter
-          - io.github.flattool.Warehouse
-          - com.github.wwmm.easyeffects
-          - be.alexandervanhee.gradia
+          - io.missioncenter.MissionCenter # Mission Center
+          - io.github.flattool.Warehouse # Warehouse
+          - com.github.wwmm.easyeffects # Easy Effects
+          - be.alexandervanhee.gradia # Gradia
+          - io.github.maniacx.BudsLink # BudsLink
           
 # Additional setup for Mission Center
   - type: dnf
