@@ -90,7 +90,7 @@ modules:
       - 10794 # Overview Seamless Zoom
         # https://extensions.gnome.org/extension/10794/overview-seamless-zoom/
         
-# Prebake Mission Center, Warehouse, and EasyEffects
+# Prebake Mission Center, Warehouse, EasyEffects, and Gradia
   - type: default-flatpaks
     configurations:
       - notify: false
@@ -101,6 +101,7 @@ modules:
           - io.missioncenter.MissionCenter
           - io.github.flattool.Warehouse
           - com.github.wwmm.easyeffects
+          - be.alexandervanhee.gradia
           
 # Additional setup for Mission Center
   - type: dnf
@@ -117,5 +118,6 @@ modules:
     user:
       enabled:
         - easyeffects-presets-copy.service
+        
     
   - type: signing # this sets up the proper policy & signing files for signed images to work fully
