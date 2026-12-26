@@ -91,7 +91,6 @@ modules:
         # https://extensions.gnome.org/extension/10794/overview-seamless-zoom/
       - 6670 # Bluetooth Battery Meter
         # https://extensions.gnome.org/extension/6670/bluetooth-battery-meter/
-      - 1319 # https://extensions.gnome.org/extension/1319/gsconnect/
       - 4691 # https://extensions.gnome.org/extension/4691/pip-on-top/
       - 10660 # https://extensions.gnome.org/extension/10660/quick-settings-scroll/
         
@@ -129,5 +128,10 @@ modules:
   - type: script
     scripts: 
       - install-gradia-capture.sh
+      
+# Installs GSConnect
+  - type: script
+    scripts:
+      - install-gsconnect.sh
     
   - type: signing # this sets up the proper policy & signing files for signed images to work fully
