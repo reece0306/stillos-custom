@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 set -eoux pipefail
 # Gradia Capture
 bash /usr/share/gnome-shell/extensions/gradia-integration@alexandervanhee.github.io/build.sh
