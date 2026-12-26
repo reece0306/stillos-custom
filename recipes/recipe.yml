@@ -111,10 +111,5 @@ modules:
   - type: script
     scripts: 
       - mission-center-setup.sh
-      
-# Add JackHack96 EasyEffects Presets
-  - type: script
-    scripts: 
-      - jackhack96-install-presets.sh
     
   - type: signing # this sets up the proper policy & signing files for signed images to work fully
